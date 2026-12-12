@@ -1057,8 +1057,27 @@ class MuseEngine:
         return out
 
     # ---------------- 附件（生成结果） ----------------
+    _VIDEO_CARD_BUTTON_JS = r"""
+      var videoCardSelector = '[data-testid^="hatch-chat-attachment-presentation-video"]';
+      function videoCardButton(card) {
+        if (!card.matches(videoCardSelector)) return null;
+        var selector = 'button,[role=button]';
+        var buttons = [...card.querySelectorAll(selector)];
+        var wrapper = card.closest(selector);
+        if (wrapper && wrapper.querySelectorAll(videoCardSelector).length === 1) buttons.push(wrapper);
+        var widget = card.closest('[class*="group/widget-presentation"]');
+        if (widget && widget !== card && widget.querySelectorAll(videoCardSelector).length === 1) {
+          buttons.push(...widget.querySelectorAll(selector));
+        }
+        var label = /^open\s+(?:(?:animated\s+)?video\b|.*\.(?:mp4|webm|mov)\b)/i;
+        return buttons.find(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+          && b.getClientRects().length && getComputedStyle(b).visibility === 'visible'
+          && [b.getAttribute('aria-label'), b.innerText].some(s => label.test((s||'').trim())));
+      }
+    """
     _ATT_JS = (
         "(function(){"
+        + _VIDEO_CARD_BUTTON_JS +
         "var list = []; var seen = new Set();"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
@@ -1067,17 +1086,20 @@ class MuseEngine:
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
-        "  var primary = isVid ? (v || img) : (img || v);"
-        "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  var vSrc = v ? (v.currentSrc || v.src || '') : '';"
+        "  var iSrc = img ? (img.currentSrc || img.src || '') : '';"
+        "  var primary = isVid ? (vSrc ? v : img) : (iSrc ? img : v);"
+        "  var src = primary === v ? vSrc : iSrc;"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
         "      hasVideo: !!v,"
+        "      hasVideoViewer: !!videoCardButton(el),"
         "      hasImg: !!img,"
         "      src: src,"
-        "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
-        "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
+        "      vSrc: vSrc,"
+        "      iSrc: iSrc,"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
         "    });"
@@ -1299,17 +1321,18 @@ class MuseEngine:
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
-                    # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
-                    # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
-                    # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 已有视频源可直接读取；新卡片的播放按钮表示需要打开查看器。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or a.get("hasVideoViewer")
                     )
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = ("image" in tid) or (
+                        not has_video and not a.get("hasVideoViewer")
+                        and not src.endswith((".mp4", ".webm", ".mov"))
+                    )
                 if is_match:
                     matching_atts.append(a)
 
@@ -1319,11 +1342,12 @@ class MuseEngine:
                 v_src = att.get("vSrc") or ""
                 w = att.get("w", 0) or 0
                 h = att.get("h", 0) or 0
-                # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
                 if expect == "video":
                     check_src = v_src if v_src else (
                         src if src.endswith((".mp4", ".webm", ".mov")) else ""
                     )
+                    if not check_src and att.get("hasVideoViewer") and src and src not in baseline_sources:
+                        return att  # 封面 src 仅用于定位当前卡片。
                 else:
                     check_src = src
                 if check_src and check_src not in baseline_sources:
@@ -1730,6 +1754,7 @@ class MuseEngine:
     })(%s, %s)"""
     _CLOSE_VIEWER_JS = (
         "(function(){var t=document.activeElement||document.body;"
+        "delete window.__muse2apiVideoViewer;"
         "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
         "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));});return 1;})()"
     )
@@ -1774,28 +1799,130 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------------- 视频查看器 ----------------
+    _VIDEO_VIEWER_JS = r"""
+      var dialogSelector = '[role=dialog],[aria-modal=true]';
+      function visible(el) {
+        return el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+      }
+      function videoSource(v) {
+        return v.currentSrc || v.src || v.querySelector('source[src]')?.src || '';
+      }
+      function openedDialog(state) {
+        var playerDialog = state.player?.closest(dialogSelector);
+        if (playerDialog && visible(playerDialog)) return playerDialog;
+        var dialogs = [...document.querySelectorAll(dialogSelector)]
+          .filter(d => visible(d) && !state.dialogs.has(d));
+        return dialogs.length === 1 ? dialogs[0] : null;
+      }
+    """
+    _OPEN_VIDEO_VIEWER_JS = (
+        "(function(cover){" + _VIDEO_CARD_BUTTON_JS + _VIDEO_VIEWER_JS + r"""
+          for (var card of document.querySelectorAll(videoCardSelector)) {
+            if (card.closest('form,[class*=chat-user-bubble],[class*="group/msg"]')) continue;
+            if (![...card.querySelectorAll('img')].some(m => (m.currentSrc||m.src) === cover)) continue;
+            var button = videoCardButton(card);
+            if (!button) continue;
+            window.__muse2apiVideoViewer = {
+              card, cover,
+              sources: new Set([...document.querySelectorAll('video')].map(videoSource)),
+              dialogs: new Set([...document.querySelectorAll(dialogSelector)].filter(visible)),
+              player: null
+            };
+            button.click();
+            return true;
+          }
+          return false;
+        })(%s)"""
+    )
+    _READ_VIDEO_VIEWER_JS = (
+        "(function(){" + _VIDEO_VIEWER_JS + r"""
+          var state = window.__muse2apiVideoViewer;
+          if (!state) return null;
+          var panel = openedDialog(state);
+          var players = [...document.querySelectorAll('video')].filter(v => {
+            var src = videoSource(v);
+            if (!visible(v) || !src || src === state.cover || state.sources.has(src)) return false;
+            if (state.card.contains(v) || (panel && panel.contains(v))) return true;
+            return !v.closest('[data-testid^="hatch-chat-attachment-presentation-"],'
+              + '[class*="hatch-agent-bubble-bg"],form,[class*=chat-user-bubble],[class*="group/msg"],'
+              + dialogSelector);
+          });
+          var scoped = players.filter(v => state.card.contains(v) || (panel && panel.contains(v)));
+          if (scoped.length) players = scoped;
+          if (players.length !== 1) return null;
+          var v = players[0];
+          state.player = v;
+          return JSON.stringify({src:videoSource(v), w:v.videoWidth, h:v.videoHeight});
+        })()"""
+    )
+
+    def _open_video_viewer(self, cover: str) -> bool:
+        try:
+            return self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(cover)) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _wait_video_source(self, timeout: float, stop_event=None) -> dict | None:
+        deadline = time.monotonic() + timeout
+        previous = None
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                raise MuseGenerationError("任务已取消")
+            try:
+                raw = self.page.js(self._READ_VIDEO_VIEWER_JS)
+                cur = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            if cur and ((cur["w"] and cur["h"]) or (previous and cur["src"] == previous["src"])):
+                return cur
+            previous = cur
+            time.sleep(min(0.3, max(0, deadline - time.monotonic())))
+        return previous
+
     # ---------------- 下载兜底 ----------------
-    def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
+    _DOWNLOAD_RESULT_JS = (
+        "(function(src, videoViewer){" + _VIDEO_VIEWER_JS + r"""
+          function downloadButton(node) {
+            if (!node) return null;
+            var selector = 'button,[role=button]' + (videoViewer ? ',a[download]' : '');
+            return [...node.querySelectorAll(selector)].find(b => {
+              var labeled = /下载|保存|download/i.test(b.getAttribute('aria-label')||'');
+              if (!videoViewer) return labeled;
+              return !b.disabled && b.getAttribute('aria-disabled') !== 'true' && visible(b)
+                && (labeled || b.hasAttribute('download') || /^(?:下载|保存|download\b)/i.test((b.innerText||'').trim()));
+            });
+          }
+          var state = videoViewer && window.__muse2apiVideoViewer;
+          var button = state && downloadButton(openedDialog(state));
+          if (!button) {
+            var media = [...document.querySelectorAll('img,video')].find(m => (m.currentSrc||m.src||'') === src);
+            var card = state && state.card.isConnected ? state.card
+              : media?.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
+            if (card) button = downloadButton(card.closest('[class*="group/widget-presentation"]')||card);
+          }
+          if (!button) return 'none';
+          button.click();
+          return 'ok';
+        })(%s, %s)"""
+    )
+
+    def _download_fallback(self, src: str, timeout: float = 180, *,
+                           video_viewer: bool = False, stop_event=None) -> str | None:
+        if stop_event is not None and stop_event.is_set():
+            raise MuseGenerationError("任务已取消")
+        if timeout <= 0:
+            return None
         directory = self.download_dir
         before = set(os.listdir(directory))
-        # ponytail: fail closed when the selected result has no local download;
-        # never click an unrelated/global button that can return the upload.
-        clicked = self.page.js("""(function(src){
-            var media=[...document.querySelectorAll('img,video')]
-                .find(m=>(m.currentSrc||m.src||'')===src);
-            var node=media && media.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-            if(!node) return 'none';
-            node=node.closest('[class*="group/widget-presentation"]')||node;
-            var b=[...node.querySelectorAll('button,[role=button]')]
-                .find(x=>/下载|保存|download/i.test(x.getAttribute('aria-label')||''));
-            if(!b) return 'none';
-            b.click();return 'ok';
-        })(%s)""" % json.dumps(src))
+        clicked = self.page.js(self._DOWNLOAD_RESULT_JS % (json.dumps(src), json.dumps(video_viewer)))
         if clicked == "none":
             return None
         deadline = time.time() + timeout
         while time.time() < deadline:
-            time.sleep(1.5)
+            if stop_event is not None and stop_event.is_set():
+                raise MuseGenerationError("任务已取消")
+            time.sleep(min(1.5, max(0, deadline - time.time())))
             new = [f for f in (set(os.listdir(directory)) - before)
                    if not f.endswith(".crdownload")]
             if new:
@@ -2096,7 +2223,11 @@ class MuseEngine:
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
 
             data = mime = url = None
-            selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
+            path = None
+            card_src = att.get("src") or ""
+            direct_video_src = att.get("vSrc") or (card_src if card_src.endswith((".mp4", ".webm", ".mov")) else "")
+            video_viewer = expect == "video" and not direct_video_src and bool(att.get("hasVideoViewer"))
+            selected_src = direct_video_src if expect == "video" else card_src
             out_w, out_h = att.get("w"), att.get("h")
             full = self._full_image_src(att) if expect == "image" else None
             if full:
@@ -2108,11 +2239,36 @@ class MuseEngine:
                     data = mime = url = None
                     log.warning("原图读取失败，改用缩略图")
                 self._close_viewer()
+            opened = False
             try:
+                if video_viewer:
+                    out_w = out_h = 0
+                    opened = self._open_video_viewer(card_src)
+                    if opened:
+                        # Leave time for the card's download button if the player never loads.
+                        video = self._wait_video_source(min(20, (deadline - time.monotonic()) / 2), stop_event)
+                        if video:
+                            selected_src = video["src"]
+                            out_w, out_h = video["w"], video["h"]
+                if not data and selected_src:
+                    try:
+                        data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                        if video_viewer:
+                            mime = _sniff_mime(data)
+                            if mime not in ("video/mp4", "video/webm", "video/quicktime"):
+                                raise MuseGenerationError("视频查看器未返回视频内容")
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                        self._debug_dump("extract-fail")
                 if not data:
-                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
-            except Exception:  # noqa: BLE001
-                self._debug_dump("extract-fail")
+                    if video_viewer:
+                        path = self._download_fallback(card_src, timeout=min(180, deadline - time.monotonic()),
+                                                       video_viewer=True, stop_event=stop_event)
+                    else:
+                        path = self._download_fallback(selected_src)
+            finally:
+                if opened:
+                    self._close_viewer()
 
             if data and hashlib.sha256(data).hexdigest() in upload_hashes:
                 log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
@@ -2122,23 +2278,23 @@ class MuseEngine:
 
             if data:
                 ext = self._pick_ext(mime, url, expect)
+                kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+                if expect == "video" and kind != "video":
+                    raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 name = f"{uuid.uuid4().hex}{ext}"
                 dst = os.path.join(self.cfg.media_dir, name)
                 with open(dst, "wb") as f:
                     f.write(data)
-                kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
-                if expect == "video" and kind != "video":
-                    raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
                         "w": out_w, "h": out_h}
 
-            path = self._download_fallback(selected_src)
             if not path:
                 raise MuseGenerationError("已生成但未能取回文件")
             with open(path, "rb") as f:
-                digest = hashlib.sha256(f.read()).hexdigest()
+                downloaded = f.read()
+            digest = hashlib.sha256(downloaded).hexdigest()
             if digest in upload_hashes:
                 os.remove(path)
                 log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
@@ -2146,22 +2302,27 @@ class MuseEngine:
                 time.sleep(0.1)
                 continue
             ext = os.path.splitext(path)[1].lower() or ".bin"
-            name = f"{uuid.uuid4().hex}{ext}"
-            dst = os.path.join(self.cfg.media_dir, name)
-            shutil.move(path, dst)
+            if video_viewer:
+                mime = _sniff_mime(downloaded)
+                if mime not in ("video/mp4", "video/webm", "video/quicktime"):
+                    raise MuseGenerationError("视频查看器下载的文件不是视频")
+                ext = self._pick_ext(mime, "", expect)
             kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
             if expect == "video" and kind != "video":
                 raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
-            return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
+            name = f"{uuid.uuid4().hex}{ext}"
+            dst = os.path.join(self.cfg.media_dir, name)
+            shutil.move(path, dst)
+            return {"path": dst, "filename": name, "size": len(downloaded), "ext": ext, "mime": mime or "",
                     "kind": kind,
                     "via": "download", "attachment": att.get("tid"),
-                    "w": att.get("w"), "h": att.get("h")}
+                    "w": out_w, "h": out_h}
         raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:
         m = (mime or "").lower()
-        for key, ext in (("mp4", ".mp4"), ("webm", ".webm"), ("png", ".png"),
+        for key, ext in (("mp4", ".mp4"), ("webm", ".webm"), ("quicktime", ".mov"), ("png", ".png"),
                          ("jpeg", ".jpg"), ("jpg", ".jpg"), ("webp", ".webp"),
                          ("gif", ".gif")):
             if key in m:
