@@ -23,7 +23,7 @@ OpenAI 兼容:
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import asyncio
 import copy
@@ -47,14 +47,14 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import model_validator, BaseModel, Field, SecretStr, ValidationError, field_validator
 
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable, muse_thread_url
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -561,6 +561,22 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         stop_event.set()
 
 
+class ConversationRequest(BaseModel):
+    mode: Literal["new", "continue"]
+    id: str | None = Field(default=None, pattern=r"^conv_[a-f0-9]{32}$")
+
+    @model_validator(mode="after")
+    def check_mode(self):
+        if (self.mode == "continue") != bool(self.id):
+            raise ValueError("续聊必须填写对话 ID，新建对话不能携带旧 ID。")
+        return self
+
+
+class BindConversationRequest(BaseModel):
+    url: str = Field(max_length=2048)
+    source_task_id: str | None = Field(default=None, pattern=r"^task_[a-f0-9]{20}$")
+
+
 class ImageRequest(BaseModel):
     prompt: str
     model: str = "muse-image"
@@ -577,6 +593,7 @@ class ImageRequest(BaseModel):
     files: list | None = None
     reference_image: str | None = None
     async_: bool = Field(False, alias="async")
+    conversation: ConversationRequest | None = None
 
 
 class VideoRequest(BaseModel):
@@ -595,6 +612,7 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    conversation: ConversationRequest | None = None
 
 
 class ChatMessage(BaseModel):
@@ -800,7 +818,10 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
     refs = _image_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
-    if has_ref and any(k != "image" for k in kinds):
+    if r.conversation and r.conversation.mode == "continue":
+        refs_note = f"本轮附带{_reference_legend(kinds)}，按本轮说明使用参考素材。" if has_ref else ""
+        parts = [f"继续本对话的图片创作，结合此前约定与本轮要求生成或编辑一张图片。{refs_note}{r.prompt.strip()}"]
+    elif has_ref and any(k != "image" for k in kinds):
         parts = [f"基于我本次上传附带的参考素材（{_describe_kinds(kinds)}；{_reference_legend(kinds)}；"
                  f"只使用本次上传的这些附件，各附件的用途以下面的描述为准）"
                  f"进行生图/编辑，输出一张图片：{r.prompt.strip()}"]
@@ -1059,14 +1080,19 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
 
     gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
     is_vertical = any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920"))
+    is_horizontal = any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080"))
 
     parts = []
-    if is_vertical:
+    if r.conversation and r.conversation.mode == "continue":
+        ratio = "9:16 竖屏" if is_vertical else "16:9 横屏" if is_horizontal else (ar or sz)
+        refs_note = f"本轮附带{_reference_legend(kinds)}，按本轮说明使用参考素材。" if has_ref else ""
+        parts.append(f"继续本对话的视频创作，结合此前约定与本轮要求生成 {dur} 秒{ratio}视频。{refs_note}{user_prompt}")
+    elif is_vertical:
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
         else:
             parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+    elif is_horizontal:
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
         else:
@@ -1195,7 +1221,11 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    conversation: ConversationRequest | None = None) -> tuple[dict, str | None]:
+    bound = _resolve_conversation(conversation)
+    if bound:
+        account_id = bound["account_id"]
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1205,18 +1235,19 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     _generation_callback(on_queue, queued)
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
-    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
+    if (kind == "video" and not account_id and conversation is None and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
                                       reference_images, on_acquired, on_account, on_queue,
                                       on_error, queued, queue_timeout)
     try:
+        thread = {"capture_thread": True, "thread_url": bound["url"] if bound else None} if conversation else {}
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout, **thread)
     finally:
         GEN_LOCK.release()
 
@@ -1301,7 +1332,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None,
+                    thread_url: str | None = None, capture_thread: bool = False) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1391,10 +1423,20 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine_kwargs["reference_images"] = refs
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
+                if capture_thread:
+                    engine_kwargs.update(capture_thread=True, thread_url=thread_url)
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
+                if capture_thread:
+                    actual = res.pop("thread_url", None)
+                    if thread_url and actual != thread_url:
+                        raise MuseGenerationError("返回的结果不在原 Muse.ai 对话中。")
+                    if actual:
+                        res.update(_conversation_fields(store.save_conversation(actual, cur_acc["id"])))
+                    else:
+                        res["conversation_error"] = "成品已生成，但 Muse.ai 未返回可绑定的对话链接。"
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
@@ -1404,6 +1446,11 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
+                # The request might already be posted. Never repeat it or change accounts for a conversation.
+                if capture_thread:
+                    if on_error:
+                        on_error(str(exc))
+                    raise
                 last_exc = _record_generation_failure(cur_acc, exc)
             if on_error:
                 on_error(str(last_exc))
@@ -1460,6 +1507,64 @@ def models(_=Depends(auth)):
 
 
 # ------------------------- 生图 -------------------------
+def _conversation_fields(record: dict) -> dict:
+    return {"conversation_id": record["id"], "conversation_url": record["url"]}
+
+
+def _resolve_conversation(request: ConversationRequest | None) -> dict | None:
+    if not request or request.mode == "new":
+        return None
+    record = store.get_conversation(request.id)
+    account = store.get_account(record["account_id"]) if record else None
+    if not account or not account.get("enabled", True) or not account.get("cookies"):
+        raise MuseGenerationError("原 Muse.ai 对话或其原账号不可用。请重新绑定原对话。")
+    return record
+
+
+def _conversation_options(request: ConversationRequest | None) -> dict:
+    if request:
+        try:
+            _resolve_conversation(request)
+        except MuseGenerationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"conversation": request}
+    return {}
+
+
+def _conversation_result(result: dict) -> dict:
+    return {key: result[key] for key in ("conversation_id", "conversation_url", "conversation_error") if key in result}
+
+
+@app.get("/v1/conversations/capabilities")
+def conversation_capabilities(_=Depends(auth)):
+    return {"media_conversations": True}
+
+
+@app.post("/v1/conversations/bind")
+def bind_media_conversation(req: BindConversationRequest, _=Depends(auth)):
+    try:
+        url = muse_thread_url(req.url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if req.source_task_id:
+        source = store.get_task(req.source_task_id)
+        account = store.get_account(source["account"]) if source and source.get("account") else None
+    else:
+        eligible = [a for a in store.accounts if a.get("enabled", True) and a.get("cookies")]
+        if len(eligible) > 1:
+            raise HTTPException(409, "有多个 Muse 账号，请提供该对话原生成任务的 Muse2API 任务 ID 以核对原账号。")
+        account = eligible[0] if eligible else None
+    if not account or not account.get("enabled", True) or not account.get("cookies"):
+        raise HTTPException(409, "找不到可用的原对话账号。")
+    with _account_operation(account["id"]) as leased:
+        try:
+            engine.start()
+            engine.resume_thread(leased["cookies"], leased.get("cookies_exp"), leased["id"], url)
+        except (MuseGenerationError, MuseAuthError, MuseProxyError) as exc:
+            raise HTTPException(409, f"无法打开原 Muse.ai 对话。{exc}") from exc
+        return _conversation_fields(store.save_conversation(url, leased["id"]))
+
+
 def _image_response(req: ImageRequest, res: dict) -> dict:
     item = {"revised_prompt": req.prompt, "url": media_url(res["filename"]),
             "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"]}
@@ -1468,7 +1573,7 @@ def _image_response(req: ImageRequest, res: dict) -> dict:
         with open(fpath, "rb") as f:
             item["b64_json"] = base64.b64encode(f.read()).decode()
         item.pop("url", None)
-    return {"created": int(time.time()), "data": [item]}
+    return {"created": int(time.time()), "data": [item], **_conversation_result(res)}
 
 
 def _generic_upload_mime(mime: str) -> bool:
@@ -1499,11 +1604,15 @@ def _prepare_reference_images(images: list[str]) -> list[str]:
 def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                  idempotency_key: str | None = None):
     """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
+    conversation = _conversation_options(req.conversation)
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_fields = req.model_dump(by_alias=True)
+    if req.conversation is None:
+        request_fields.pop("conversation", None)
     request_hash = hashlib.sha256(json.dumps(
-        {"request": req.model_dump(by_alias=True), "references": reference_images},
+        {"request": request_fields, "references": reference_images},
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     with IMAGE_TASK_LOCK:
         tasks = list(store.tasks.values())
@@ -1538,10 +1647,11 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error, **conversation)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
+                              **_conversation_result(res),
                               url=media_url(res["filename"]),
                               result={**{k: res[k] for k in ("filename", "size", "kind")},
                                       "url": media_url(res["filename"])})
@@ -1584,9 +1694,10 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
     timeout = req.timeout or CFG.image_timeout
     if req.async_:
         return _queue_image(req, prompt, ref_images)
+    conversation = _conversation_options(req.conversation)
     try:
         res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+            _run_generation, prompt, "image", timeout, reference_images=ref_images, **conversation)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1606,6 +1717,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     timeout = None
     ref_image_data: list[str] = []
     async_mode = False
+    conversation = None
 
     if "multipart/form-data" in content_type:
         form = await request.form(
@@ -1616,6 +1728,11 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = form.get("size")
         aspect_ratio = form.get("aspect_ratio")
         response_format = form.get("response_format") or "url"
+        if form.get("conversation") is not None:
+            try:
+                conversation = ConversationRequest.model_validate_json(form.get("conversation"))
+            except ValidationError as exc:
+                raise HTTPException(422, "conversation 必须是有效的对话配置。") from exc
         timeout_val = form.get("timeout")
         if timeout_val:
             try:
@@ -1655,6 +1772,11 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = body.get("size")
         aspect_ratio = body.get("aspect_ratio")
         response_format = body.get("response_format") or "url"
+        if body.get("conversation") is not None:
+            try:
+                conversation = ConversationRequest.model_validate(body["conversation"])
+            except ValidationError as exc:
+                raise HTTPException(422, "conversation 必须是有效的对话配置。") from exc
         timeout = body.get("timeout")
         raw_images = body.get("images")
         if raw_images is not None and not isinstance(raw_images, list):
@@ -1674,6 +1796,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         response_format=response_format,
         timeout=timeout,
         images=ref_image_data,
+        conversation=conversation,
         **{"async": async_mode}
     )
     ref_image_data = await asyncio.to_thread(
@@ -1682,10 +1805,11 @@ async def images_edits(request: Request, _=Depends(auth)):
     gen_timeout = timeout or CFG.image_timeout
     if req_obj.async_:
         return _queue_image(req_obj, full_prompt, ref_image_data)
+    conversation_options = _conversation_options(req_obj.conversation)
     try:
         res, _acc = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            reference_images=ref_image_data, **conversation_options)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1698,6 +1822,7 @@ async def images_edits(request: Request, _=Depends(auth)):
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    conversation = _conversation_options(req.conversation)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
 
@@ -1718,10 +1843,11 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                                           on_queue=timing.queued, on_error=timing.error, **conversation)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
+                              **_conversation_result(res),
                               url=vurl,
                               video={"url": vurl},
                               result={"url": vurl,

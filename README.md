@@ -452,6 +452,16 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
 
 ---
 
+### 顺着原 Muse.ai 对话继续生成
+
+经 API 鉴权的客户端可以用 `GET /v1/conversations/capabilities` 检测此能力。图片生成、图片任务、图片编辑和视频接口接收可选的 `conversation` 对象。
+
+- 首轮传 `{"mode":"new"}`。生成成功后，图片同步结果或异步任务查询会返回 `conversation_id` 和 `conversation_url`。
+- 下一轮传 `{"mode":"continue","id":"conv_…"}`。服务会使用原账号打开该对话，确认历史已加载后发送，并从本轮回复取成品。原对话不可用时该轮报错。
+- 绑定已有链接用 `POST /v1/conversations/bind`，JSON 提供 `url`（`https://muse.ai/thread/…`）。多账号部署还需提供 `source_task_id` 以核对原账号。绑定只检查能否打开对话。绑定记录保存在现有任务数据目录中的 `conversations.json`。
+
+省略 `conversation` 时沿用独立生成。图片编辑的 multipart 请求可把 `conversation` 作为 JSON 字符串表单字段传入。
+
 ## 🎞️ 参考素材：图片 / 视频 / 音频 / 文档
 
 生图、图像编辑、图片任务与视频接口都可以附带参考素材，限制与 muse.ai 网页端一致：

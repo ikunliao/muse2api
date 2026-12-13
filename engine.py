@@ -39,6 +39,18 @@ from proxy import HTTPProxyRelay, request_proxy_context
 log = logging.getLogger("muse2api")
 
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
+
+
+def muse_thread_url(value: str) -> str:
+    """Return a canonical, existing-thread URL. Never navigate to an arbitrary host."""
+    try:
+        url = urllib.parse.urlsplit(value.strip())
+    except (TypeError, ValueError):
+        raise ValueError("请提供有效的 Muse.ai 对话链接。") from None
+    if url.scheme != "https" or url.netloc.lower() != "muse.ai" or not re.fullmatch(
+            r"/thread/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/?", url.path, re.I | re.ASCII):
+        raise ValueError("请提供 https://muse.ai/thread/… 下的原对话链接。")
+    return "https://muse.ai" + url.path.rstrip("/").lower()
 # 参考素材上限对齐 muse.ai 网页端（maxFilesPerUpload=10 / maxFileSize=40 MiB /
 # maxVideoDurationSeconds=120）。常量名沿用 *_IMAGES，但统计的是全部素材。
 MAX_REFERENCE_IMAGES = 10
@@ -822,7 +834,8 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
-    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
+    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None,
+                    *, thread_url: str | None = None):
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
         # A lease snapshots routing; a concurrent config edit must never change its exit.
@@ -832,7 +845,9 @@ class MuseEngine:
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
             try:
-                if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0):
+                if ((not thread_url or self.current_thread_url() == thread_url)
+                        and self.page.js("!!document.querySelector('textarea')")
+                        and self._wait_ws_ready(self.page, timeout=8.0)):
                     return self.page
             except Exception:
                 pass
@@ -872,7 +887,7 @@ class MuseEngine:
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
         self._apply_cookies(page, cookies, expires)
-        page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+        page.send("Page.navigate", {"url": thread_url or "https://muse.ai/thread/new"})
         if self._wait_ws_ready(page, timeout=self.cfg.login_wait):
             self.current_acc_id = account_id
             return page
@@ -894,6 +909,31 @@ class MuseEngine:
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
+
+    def current_thread_url(self) -> str | None:
+        try:
+            href = self.page.js("location.origin + location.pathname")
+            return muse_thread_url(href) if isinstance(href, str) else None
+        except Exception:
+            return None
+
+    def resume_thread(self, cookies: dict, expires: dict | None, account_id: str, url: str):
+        url = muse_thread_url(url)
+        self.ensure_page(cookies, expires, account_id=account_id, thread_url=url)
+        thread_ready = r"""(function(url){
+          if (location.origin + location.pathname.replace(/\/$/, '') !== url) return false;
+          if (document.querySelector('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],'
+              + 'button[aria-label*="停止"]')) return false;
+          return [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
+            .some(b => /chat-user-bubble|hatch-agent-bubble-bg/.test(b.className || '') && (b.innerText || '').trim());
+        })(%s)""" % json.dumps(url)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            self._scroll_bottom()
+            if self.page.js(thread_ready) is True:
+                return
+            time.sleep(0.2)
+        raise MuseGenerationError("原 Muse.ai 对话不可访问、仍在生成或历史消息未加载。本次未发送。")
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         self._close_page()
@@ -1076,11 +1116,25 @@ class MuseEngine:
       }
     """
     _ATT_JS = (
-        "(function(){"
+        "(function(scoped){"
         + _VIDEO_CARD_BUTTON_JS +
+        r"""
+        var anchor;
+        if (scoped) {
+          var turn = window.__muse2apiContinuation;
+          if (!turn || location.origin + location.pathname.replace(/\/$/, '') !== turn.url) return '[]';
+          var users = [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
+            .filter(b => /chat-user-bubble/.test(b.className || ''));
+          anchor = users.at(-1);
+          var clean = s => (s || '').replace(/\s+/g, ' ').trim();
+          if (!anchor || turn.before.has(anchor) || !clean(anchor.innerText).includes(turn.prompt)
+              || (turn.last?.isConnected && !(turn.last.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING))) return '[]';
+        }
+        """
         "var list = []; var seen = new Set();"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
+        "  if(anchor && (anchor.contains(el) || !(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))) return;"
         "  seen.add(el);"
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
@@ -1111,12 +1165,12 @@ class MuseEngine:
         "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
         "});"
         "return JSON.stringify(list);"
-        "})()"
+        "})(%s)"
     )
 
-    def attachments(self) -> list[dict]:
+    def attachments(self, scoped: bool = False) -> list[dict]:
         try:
-            raw = self.page.js(self._ATT_JS)
+            raw = self.page.js(self._ATT_JS % json.dumps(scoped))
             return json.loads(raw) if raw else []
         except Exception:  # noqa: BLE001
             return []
@@ -1173,7 +1227,7 @@ class MuseEngine:
         "b.click();return 'clicked';})()"
     )
 
-    def _send(self, prompt: str):
+    def _send(self, prompt: str, *, thread_url: str | None = None):
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
@@ -1221,13 +1275,20 @@ class MuseEngine:
         clicked = "no-button"
         t_deadline = time.time() + 3.0
         while time.time() < t_deadline:
-            res = self._click_send()
+            if thread_url:
+                res = self.page.js(r"(function(url){if(location.origin + location.pathname.replace(/\/$/, '') !== url)"
+                                   " return 'wrong-thread'; return " + self._CLICK_SEND_JS + ";})("
+                                   + json.dumps(thread_url) + ")")
+                if res == "wrong-thread":
+                    raise MuseGenerationError("原 Muse.ai 对话已跳转。本次未发送。")
+            else:
+                res = self._click_send()
             if res == "clicked":
                 clicked = "clicked"
                 break
             time.sleep(0.08)
 
-        if clicked != "clicked":
+        if clicked != "clicked" and not thread_url:
             # 兜底：Ctrl+Enter 或普通 Enter
             for combo in ({"modifiers": 1}, {}):
                 for t in ("keyDown", "char", "keyUp"):
@@ -1295,7 +1356,8 @@ class MuseEngine:
 
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         thread_url: str | None = None) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1312,7 +1374,9 @@ class MuseEngine:
                 raise MuseGenerationError("客户端已断开连接，终止生成任务")
             time.sleep(0.6)
             self._scroll_bottom()
-            atts = self.attachments()
+            if thread_url and self.current_thread_url() != thread_url:
+                raise MuseGenerationError("续聊时 Muse.ai 离开了原对话，已停止等待。")
+            atts = self.attachments(scoped=True) if thread_url else self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
             for a in atts:
@@ -1403,7 +1467,7 @@ class MuseEngine:
 
             # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
             # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
-            if elapsed > 25.0 and cur_cnt == base_agent_cnt:
+            if not thread_url and elapsed > 25.0 and cur_cnt == base_agent_cnt:
                 unsent = self._composer_unsent()
                 if unsent and not resent:
                     resent = True
@@ -2023,15 +2087,19 @@ class MuseEngine:
         """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
         try:
             self.page.js(
-                "(function(){"
-                "var btns=Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){"
-                "var al=b.getAttribute('aria-label')||'';"
-                "return /remove\\s*attachment|移除附件|删除附件|移除|删除/i.test(al);"
-                "});"
-                "btns.forEach(function(b){b.click();});"
-                "Array.from(document.querySelectorAll('input[type=\"file\"]')).forEach(function(inp){inp.value='';});"
-                "return btns.length;"
-                "})()")
+                "(function(){" + self._COMPOSER_ROOTS_JS + r"""
+                  var bubble = '[class*=chat-user-bubble],[class*="group/msg"],[class*=hatch-chat-groupable-bubble]';
+                  for (var root of __composerRoots()) {
+                    var buttons = [...root.querySelectorAll('button[aria-label]')].filter(b => !b.closest(bubble)
+                      && /remove\s*attachment|移除附件|删除附件/i.test(b.getAttribute('aria-label') || ''));
+                    var input = [...root.querySelectorAll('input[type="file"]')].find(el => !el.closest(bubble));
+                    if (!buttons.length && !input) continue;
+                    buttons.forEach(b => b.click());
+                    if (input) input.value = '';
+                    if (buttons.length) return buttons.length;
+                  }
+                  return 0;
+                })()""")
             time.sleep(0.3)
         except Exception:
             pass
@@ -2181,24 +2249,37 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, *, thread_url: str | None = None, capture_thread: bool = False) -> dict:
         deadline = time.monotonic() + timeout
-        self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
+        if thread_url:
+            self.resume_thread(cookies, expires, account_id, thread_url)
+            if self._composer_unsent():
+                raise MuseGenerationError("原对话输入框有未发送的内容。本次未发送。")
+        else:
+            self.ensure_page(cookies, expires, account_id=account_id)
+            self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
         try:
-            return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+            kwargs = {"thread_url": thread_url} if thread_url else {"fresh_thread": True} if capture_thread else {}
+            result = self._generate_attached(prompt, expect, deadline, on_progress,
+                                             stop_event, (upload or {}).get("hashes") or set(), **kwargs)
+            if thread_url or capture_thread:
+                actual = self.current_thread_url()
+                if thread_url and actual != thread_url:
+                    raise MuseGenerationError("Muse.ai 返回的结果不在原对话，已停止续聊。")
+                result["thread_url"] = actual
+            return result
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, upload_hashes: set, *, thread_url: str | None = None,
+                           fresh_thread: bool = False) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2206,7 +2287,15 @@ class MuseEngine:
         base_agent_cnt = self._agent_count()
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
-        if self._send(prompt) not in ("clicked", "enter-sent"):
+        thread_kwargs = {"thread_url": thread_url} if thread_url else {}
+        if thread_url:
+            self.page.js(r"""(function(url,prompt){
+              var bubbles = [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')];
+              window.__muse2apiContinuation = {url, prompt:prompt.replace(/\s+/g, ' ').trim(),
+                before:new Set(bubbles), last:bubbles.at(-1)};
+            })(%s,%s)""" % (json.dumps(thread_url), json.dumps(prompt)))
+        send_kwargs = {"thread_url": "https://muse.ai/thread/new"} if fresh_thread else thread_kwargs
+        if self._send(prompt, **send_kwargs) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
@@ -2215,8 +2304,8 @@ class MuseEngine:
                 raise MuseGenerationError("任务已取消")
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
-                base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-                stop_event=stop_event, baseline_sources=baseline_sources
+                base_agent_cnt=base_agent_cnt, base_att_cnt=0 if thread_url else len(atts_before),
+                stop_event=stop_event, baseline_sources=baseline_sources, **thread_kwargs
             )
             if not att:
                 self._debug_dump("no-attachment")

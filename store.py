@@ -105,6 +105,23 @@ class Store:
             if _is_pos(ce.get("hatch_vml")):
                 a["expires_at"] = int(ce["hatch_vml"])
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        self.conversations_file = os.path.join(os.path.dirname(cfg.tasks_file), "conversations.json")
+        self.conversations: dict[str, dict] = _read(self.conversations_file, {})
+
+    def get_conversation(self, cid: str) -> dict | None:
+        return self.conversations.get(cid)
+
+    def save_conversation(self, url: str, account_id: str) -> dict:
+        with _LOCK:
+            for existing in self.conversations.values():
+                if existing["url"] == url and existing["account_id"] == account_id:
+                    return existing
+            cid = "conv_" + uuid.uuid4().hex
+            record = {"id": cid, "url": url, "account_id": account_id}
+            updated = {**self.conversations, cid: record}
+            _write(self.conversations_file, updated)
+            self.conversations = updated
+            return record
 
     # ---------- 账号 ----------
     def add_account(self, cookies: dict, label: str = "",
